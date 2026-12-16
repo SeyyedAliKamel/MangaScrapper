@@ -5,7 +5,14 @@ import re
 import time
 import uuid
 from typing import List, Optional, Dict, Any
-from pymangaplus.utils import proto2dict
+
+try:
+    from pymangaplus.utils import proto2dict
+    HAS_PYMANGAPLUS = True
+except ImportError:
+    proto2dict = None
+    HAS_PYMANGAPLUS = False
+
 from .base import BaseMangaProvider, MangaSearchResult, ChapterInfo
 
 class MangaPlusProvider(BaseMangaProvider):
@@ -19,6 +26,11 @@ class MangaPlusProvider(BaseMangaProvider):
 
     def __init__(self):
         super().__init__()
+        self.is_active = HAS_PYMANGAPLUS
+        self.is_available = HAS_PYMANGAPLUS
+        if not HAS_PYMANGAPLUS:
+            self.display_name = "MANGA Plus (Requires 'pymangaplus')"
+
         self.session_token = str(uuid.uuid4())
         self.session.headers.update({
             "User-Agent": (
@@ -37,6 +49,9 @@ class MangaPlusProvider(BaseMangaProvider):
         self._detail_cache: Dict[str, Dict[str, Any]] = {}
 
     def _ensure_titles(self) -> List[Dict[str, Any]]:
+        if not HAS_PYMANGAPLUS:
+            return []
+
         now = time.time()
         if self._cached_titles and (now - self._last_titles_fetch < 3600):
             return self._cached_titles
@@ -79,6 +94,9 @@ class MangaPlusProvider(BaseMangaProvider):
         return None
 
     def search(self, query: str, limit: int = 20) -> List[MangaSearchResult]:
+        if not HAS_PYMANGAPLUS:
+            return []
+
         parsed = self.parse_url(query)
         if parsed:
             try:
@@ -113,6 +131,12 @@ class MangaPlusProvider(BaseMangaProvider):
         return results
 
     def get_manga_details(self, manga_id: str) -> MangaSearchResult:
+        if not HAS_PYMANGAPLUS:
+            raise RuntimeError(
+                "MANGA Plus provider requires the 'pymangaplus' library.\n"
+                "To enable MANGA Plus, run: pip install pymangaplus"
+            )
+
         parsed = self.parse_url(manga_id)
         tid = parsed if parsed else manga_id
 
@@ -144,6 +168,12 @@ class MangaPlusProvider(BaseMangaProvider):
         )
 
     def get_chapters(self, manga_id: str) -> List[ChapterInfo]:
+        if not HAS_PYMANGAPLUS:
+            raise RuntimeError(
+                "MANGA Plus provider requires the 'pymangaplus' library.\n"
+                "To enable MANGA Plus, run: pip install pymangaplus"
+            )
+
         parsed = self.parse_url(manga_id)
         tid = parsed if parsed else manga_id
 
@@ -156,8 +186,6 @@ class MangaPlusProvider(BaseMangaProvider):
             data = proto2dict(resp.content).get("titleDetailView", {})
             self._detail_cache[tid] = data
 
-        # In MangaPlus, chapters are organized in chapter groups:
-        # firstChapterList (first 3 free chapters) and lastChapterList (latest 3 simulpubs)
         collected_chapters: List[Dict[str, Any]] = []
         seen_ids = set()
 
@@ -171,7 +199,6 @@ class MangaPlusProvider(BaseMangaProvider):
                         seen_ids.add(cid)
                         collected_chapters.append(ch)
 
-        # Build ChapterInfo objects
         chapter_infos: List[ChapterInfo] = []
         for ch in collected_chapters:
             cid = str(ch.get("chapterId"))
@@ -190,7 +217,6 @@ class MangaPlusProvider(BaseMangaProvider):
                 extra={"thumbnail": ch.get("thumbnailUrl")},
             ))
 
-        # Sort by chapter number numeric
         def sort_key(c: ChapterInfo):
             try:
                 return float(c.chapter_num)
@@ -201,6 +227,12 @@ class MangaPlusProvider(BaseMangaProvider):
         return chapter_infos
 
     def get_page_urls(self, chapter_id: str, extra: Optional[Dict[str, Any]] = None) -> List[str]:
+        if not HAS_PYMANGAPLUS:
+            raise RuntimeError(
+                "MANGA Plus provider requires the 'pymangaplus' library.\n"
+                "To enable MANGA Plus, run: pip install pymangaplus"
+            )
+
         parsed = self.parse_url(chapter_id)
         cid = parsed if parsed else chapter_id
 

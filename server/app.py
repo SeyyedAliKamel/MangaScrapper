@@ -3,6 +3,9 @@ import os
 os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
 import sys
 import tempfile
+import time
+import zipfile
+from contextlib import asynccontextmanager
 from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Response
 from fastapi.staticfiles import StaticFiles
@@ -18,9 +21,12 @@ if root_dir not in sys.path:
 import config
 from providers import (
     list_manga_providers,
+    list_manhwa_providers,
     list_h_providers,
     search_manga_providers,
     resolve_manga,
+    search_manhwa_providers,
+    resolve_manhwa,
     search_h_providers,
     resolve_h_gallery,
     get_provider,
@@ -32,9 +38,17 @@ from core.exporter import sanitize_filename
 from core.converter import conversion_manager
 from core.reader import resolve_library_path, get_book_info, get_page_image
 from core.updater import check_archive_updates, check_all_library_updates
-from core.updater import check_archive_updates, check_all_library_updates
 
-app = FastAPI(title="MangaScrapper Pro", version="2.5")
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        download_manager.shutdown()
+        conversion_manager.cancel_all()
+
+
+app = FastAPI(title="MangaScrapper Pro", version="2.5", lifespan=_app_lifespan)
 
 # Request models
 class ResolveRequest(BaseModel):
@@ -42,6 +56,10 @@ class ResolveRequest(BaseModel):
     provider: Optional[str] = None
 
 class HResolveRequest(BaseModel):
+    query_or_url: str
+    provider: Optional[str] = None
+
+class ManhwaResolveRequest(BaseModel):
     query_or_url: str
     provider: Optional[str] = None
 
@@ -79,6 +97,9 @@ class UpdateArchiveRequest(BaseModel):
 class ConvertLibraryRequest(BaseModel):
     filepath: str
 
+class DownloadZipRequest(BaseModel):
+    job_ids: List[str]
+
 class ConfigUpdateRequest(BaseModel):
     output_dir: str
 
@@ -113,16 +134,25 @@ def proxy_image(url: str = Query(...), referer: Optional[str] = None):
             req_referer = "https://cin.wtf/"
         elif "tokyo-cdn.com" in url or "mangaplus" in url:
             req_referer = "https://mangaplus.shueisha.co.jp/"
+        elif "toonily.com" in url or "tnlycdn.com" in url:
+            req_referer = "https://toonily.com/"
+        elif "manhwa18.cc" in url:
+            req_referer = "https://manhwa18.cc/"
         elif "comick" in url:
             req_referer = "https://comick.io/"
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        )
-    }
+    if "mangadex.org" in url:
+        headers = {
+            "User-Agent": "MangaScrapper/2.5 (https://github.com/MangaScrapper)"
+        }
+    else:
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            )
+        }
     if req_referer:
         headers["Referer"] = req_referer
         if "cin.wtf" in req_referer:
@@ -134,14 +164,15 @@ def proxy_image(url: str = Query(...), referer: Optional[str] = None):
         resp = requests.get(url, headers=headers, timeout=12)
         if resp.status_code == 200:
             content_type = resp.headers.get("content-type", "image/jpeg")
-            return Response(
-                content=resp.content,
-                media_type=content_type,
-                headers={
-                    "Cache-Control": "public, max-age=86400",
-                    "Access-Control-Allow-Origin": "*",
-                }
-            )
+            if "text/html" not in content_type.lower():
+                return Response(
+                    content=resp.content,
+                    media_type=content_type,
+                    headers={
+                        "Cache-Control": "public, max-age=86400",
+                        "Access-Control-Allow-Origin": "*",
+                    }
+                )
     except Exception as e:
         print(f"Proxy request failed for {url}: {e}")
 
@@ -230,6 +261,51 @@ def resolve_h(req: HResolveRequest):
 
 
 # ==========================================
+# 2b. Dedicated Manhwa / Webtoon API Endpoints (All & 18+)
+# ==========================================
+@app.get("/api/manhwa/providers")
+def get_manhwa_providers():
+    return {"providers": list_manhwa_providers()}
+
+@app.get("/api/manhwa/search")
+def search_manhwa(
+    q: str = Query(..., min_length=1),
+    provider: str = "all",
+    rating: str = "all",
+    limit: int = 24,
+):
+    try:
+        results = search_manhwa_providers(
+            query=q,
+            provider_name=provider,
+            rating=rating,
+            limit=limit,
+        )
+        return {"results": [r.to_dict() for r in results]}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/manhwa/resolve")
+def resolve_manhwa_endpoint(req: ManhwaResolveRequest):
+    try:
+        provider, details, chapters = resolve_manhwa(req.query_or_url, req.provider)
+        if not provider or not details:
+            raise HTTPException(status_code=404, detail="Could not find or resolve manhwa")
+
+        return {
+            "provider": provider.name,
+            "provider_name": provider.display_name,
+            "manhwa": details.to_dict(),
+            "chapters": [c.to_dict() for c in chapters],
+            "total_chapters": len(chapters),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to resolve manhwa: {str(e)}")
+
+
+# ==========================================
 # 3. Downloads, Task Management & Failed Pages
 # ==========================================
 @app.post("/api/download/start")
@@ -277,6 +353,16 @@ def start_download(req: DownloadRequest):
         raise HTTPException(status_code=409, detail="A download job is already actively running")
 
     return {"status": "started", "queued_chapters": len(target_chapters)}
+
+@app.post("/api/download/pause")
+def pause_download():
+    paused = download_manager.pause()
+    return {"status": "paused" if paused else "not_running"}
+
+@app.post("/api/download/resume")
+def resume_download():
+    resumed = download_manager.resume()
+    return {"status": "running" if resumed else "not_paused"}
 
 @app.post("/api/download/cancel")
 def cancel_download():
@@ -577,6 +663,38 @@ def download_converted_file(job_id: str):
 
     out_path = job["output_file"]
     return FileResponse(out_path, filename=os.path.basename(out_path))
+
+@app.post("/api/convert/download-zip")
+def download_converted_zip(req: DownloadZipRequest):
+    valid_files = []
+    for jid in req.job_ids:
+        job = conversion_manager.get_job(jid)
+        if job and job.get("status") == "completed":
+            out = job.get("output_file")
+            if out and os.path.isfile(out):
+                valid_files.append(out)
+
+    if not valid_files:
+        raise HTTPException(status_code=400, detail="No completed converted files available for download")
+
+    temp_dir = tempfile.mkdtemp(prefix="conv_zip_")
+    zip_name = f"converted_batch_{int(time.time())}.zip"
+    zip_path = os.path.join(temp_dir, zip_name)
+
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        seen_names = set()
+        for fpath in valid_files:
+            bname = os.path.basename(fpath)
+            arcname = bname
+            counter = 1
+            while arcname in seen_names:
+                base, ext = os.path.splitext(bname)
+                arcname = f"{base}_{counter}{ext}"
+                counter += 1
+            seen_names.add(arcname)
+            zf.write(fpath, arcname)
+
+    return FileResponse(zip_path, filename=zip_name)
 
 
 # ==========================================

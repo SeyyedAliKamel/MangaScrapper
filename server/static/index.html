@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MangaScrapper Pro</title>
-    <link rel="stylesheet" href="/static/style.css?v=3.4">
+    <link rel="stylesheet" href="/static/style.css?v=3.8">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>📖</text></svg>">
 </head>
 <body>
@@ -17,6 +17,9 @@
         <nav class="nav-tabs">
             <button class="tab-btn active" data-tab="tab-search">
                 <span class="tab-icon">📖</span> Manga Search
+            </button>
+            <button class="tab-btn" data-tab="tab-manhwa">
+                <span class="tab-icon">🔥</span> Manhwa (All &amp; 18+)
             </button>
             <button class="tab-btn" data-tab="tab-h-search">
                 <span class="tab-icon">🔞</span> H-Search (18+)
@@ -53,10 +56,15 @@
                     </div>
                 </form>
                 <div class="search-hint">
-                    <span class="hint-text">💡 MangaDex, MangaPill, MANGA Plus, ComicK. Paste any direct URL to inspect chapters instantly.</span>
-                    <button type="button" class="btn-secondary switch-h-btn" onclick="switchTab('tab-h-search')">
-                        🔞 Switch to Doujin / H-Search →
-                    </button>
+                    <span class="hint-text">💡 MangaDex, MangaPill, MANGA Plus. Paste any direct URL to inspect chapters instantly.</span>
+                    <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+                        <button type="button" class="btn-secondary switch-manhwa-btn" onclick="switchTab('tab-manhwa')">
+                            🔥 Switch to Manhwa (All &amp; 18+) →
+                        </button>
+                        <button type="button" class="btn-secondary switch-h-btn" onclick="switchTab('tab-h-search')">
+                            🔞 Switch to Doujin / H-Search →
+                        </button>
+                    </div>
                 </div>
             </div>
 
@@ -172,6 +180,158 @@
         </section>
 
         <!-- ============================================== -->
+        <!-- TAB 1B: DEDICATED MANHWA / WEBTOON (ALL & 18+) -->
+        <!-- ============================================== -->
+        <section id="tab-manhwa" class="tab-content">
+            <div class="search-box-card manhwa-search-card">
+                <form id="manhwa-search-form">
+                    <div class="search-bar-wrap">
+                        <select id="manhwa-search-provider" class="select-dropdown">
+                            <option value="all">🌐 All Manhwa Sources</option>
+                            <option value="toonily">Toonily (All &amp; 18+)</option>
+                            <option value="manhwa18cc">Manhwa18.cc (18+)</option>
+                            <option value="mangadex_manhwa">MangaDex (Manhwa)</option>
+                        </select>
+                        <input type="text" id="manhwa-search-input" class="search-input" placeholder="Search manhwa/webtoons (SFW &amp; 18+), e.g. Solo Leveling, Secret Class, or paste URL..." required autocomplete="off">
+                        <button type="submit" id="manhwa-search-btn" class="btn-primary">
+                            Search Manhwa
+                        </button>
+                    </div>
+                </form>
+                <div class="manhwa-controls-row">
+                    <div class="manhwa-rating-group" role="group" aria-label="Content Rating Filter">
+                        <button type="button" class="manhwa-rating-pill active" data-rating="all">🌐 All (SFW &amp; 18+)</button>
+                        <button type="button" class="manhwa-rating-pill" data-rating="adult">🔞 18+ Adult Only</button>
+                        <button type="button" class="manhwa-rating-pill" data-rating="sfw">✨ SFW Only</button>
+                    </div>
+                    <div class="quick-tags-wrap" style="margin-top:0;">
+                        <span class="quick-tags-label">Browse:</span>
+                        <span class="manhwa-quick-tag-pill" data-query="popular">🔥 Popular</span>
+                        <span class="manhwa-quick-tag-pill" data-query="latest">🆕 Latest</span>
+                        <span class="manhwa-quick-tag-pill" data-query="mature">🔞 Mature / 18+</span>
+                        <span class="manhwa-quick-tag-pill" data-query="romance">💕 Romance</span>
+                        <span class="manhwa-quick-tag-pill" data-query="action">⚔️ Action</span>
+                        <span class="manhwa-quick-tag-pill" data-query="drama">🎭 Drama</span>
+                        <span class="manhwa-quick-tag-pill" data-query="harem">👑 Harem</span>
+                    </div>
+                </div>
+                <div class="search-hint">
+                    <span>🔥 Powered by Toonily (All &amp; 18+), Manhwa18.cc (18+), &amp; MangaDex (Korean Manhwa). Paste any series URL to inspect chapters directly.</span>
+                </div>
+            </div>
+
+            <!-- Manhwa Results Grid -->
+            <div id="manhwa-results-section">
+                <div id="manhwa-results-grid" class="results-grid"></div>
+            </div>
+
+            <!-- Manhwa Detail & Chapter Selector View -->
+            <div id="manhwa-detail-view" class="detail-view">
+                <div class="nav-back-bar">
+                    <button type="button" id="btn-back-to-manhwa-results" class="btn-back">
+                        <span>←</span> Return to Manhwa Results
+                    </button>
+                    <span id="manhwa-detail-accent-badge" class="manhwa-accent-badge">MANHWA • WEBTOON</span>
+                </div>
+
+                <div class="detail-header">
+                    <img id="manhwa-detail-cover" class="detail-cover" src="" alt="Cover">
+                    <div class="detail-info">
+                        <div id="manhwa-detail-title" class="detail-title">Manhwa Title</div>
+                        <div class="detail-meta-row">
+                            <span id="manhwa-detail-provider" class="tag tag-provider">PROVIDER</span>
+                            <span id="manhwa-detail-rating-tag" class="tag" style="display:none;">18+</span>
+                            <span id="manhwa-selected-count-badge" class="tag tag-count">0 selected</span>
+                        </div>
+                        <div id="manhwa-detail-tags" class="h-tags-cloud" style="margin-bottom:0.75rem;"></div>
+                        <p id="manhwa-detail-desc" class="detail-desc"></p>
+                    </div>
+                </div>
+
+                <!-- Export Options -->
+                <div class="export-options-box">
+                    <div class="options-title">📦 Output Formats &amp; Packaging</div>
+                    <div class="checkbox-group">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="manhwa-opt-cbz" checked>
+                            <span>Per-Chapter CBZ (.cbz)</span>
+                        </label>
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="manhwa-opt-pdf" checked>
+                            <span>Per-Chapter PDF (.pdf)</span>
+                        </label>
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="manhwa-opt-images">
+                            <span>Keep Raw Image Folders</span>
+                        </label>
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="manhwa-opt-combine" checked>
+                            <span>Combine Chapters into Single Archive (e.g. Name_Chapter_1-50.cbz)</span>
+                        </label>
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="manhwa-opt-clean-temp" checked>
+                            <span>Auto-clean folders after combining (failed folders safely preserved)</span>
+                        </label>
+                    </div>
+
+                    <div class="custom-naming-section">
+                        <div class="options-title">🏷️ Custom Naming &amp; Archive Title</div>
+                        <div class="naming-controls-grid">
+                            <div>
+                                <label for="manhwa-opt-custom-name" class="control-sublabel">
+                                    Custom Title (leave empty to use original manhwa title):
+                                </label>
+                                <input type="text" id="manhwa-opt-custom-name" class="search-input" placeholder="e.g. Custom Manhwa Title">
+                            </div>
+                            <div class="range-checkbox-wrap">
+                                <label class="checkbox-label">
+                                    <input type="checkbox" id="manhwa-opt-include-range" checked>
+                                    <span>Append Chapter Range (e.g. Series_Chapter_1-50)</span>
+                                </label>
+                            </div>
+                        </div>
+                        <div class="naming-preview-box">
+                            <span id="manhwa-naming-preview-archive">📦 Archive: ...</span>
+                            <span id="manhwa-naming-preview-chapter">📄 Chapter: ...</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Selection Toolbar -->
+                <div class="selection-toolbar">
+                    <div class="toolbar-buttons">
+                        <button type="button" id="btn-manhwa-select-all" class="btn-secondary">Select All</button>
+                        <button type="button" id="btn-manhwa-deselect-all" class="btn-secondary">Deselect All</button>
+                        <button type="button" id="btn-manhwa-invert-selection" class="btn-secondary">Invert</button>
+                        <button type="button" id="btn-manhwa-toggle-sort" class="btn-secondary">⇅ Order: Low to High</button>
+                    </div>
+                    <div class="filter-and-range-wrap">
+                        <input type="text" id="manhwa-filter-chapters-input" class="search-input filter-chap-input" placeholder="🔍 Filter chapters...">
+                        <div class="range-inputs">
+                            <span class="range-label">Range:</span>
+                            <input type="number" id="manhwa-range-from" class="range-input" placeholder="From" min="0" step="any">
+                            <span class="range-dash">-</span>
+                            <input type="number" id="manhwa-range-to" class="range-input" placeholder="To" min="0" step="any">
+                            <button type="button" id="btn-manhwa-apply-range" class="btn-secondary">Apply</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Chapters List -->
+                <div id="manhwa-chapters-grid" class="chapters-grid"></div>
+
+                <div class="detail-footer-bar">
+                    <button type="button" id="btn-manhwa-bottom-back" class="btn-back">
+                        <span>←</span> Back to Manhwa Results
+                    </button>
+                    <button id="btn-manhwa-start-download" class="btn-primary start-dl-btn" disabled>
+                        🚀 Start Download (<span id="btn-manhwa-dl-count">0</span> Chapters)
+                    </button>
+                </div>
+            </div>
+        </section>
+
+        <!-- ============================================== -->
         <!-- TAB 2: DEDICATED DOUJIN / H-GALLERIES (CIN & NHENTAI) -->
         <!-- ============================================== -->
         <section id="tab-h-search" class="tab-content">
@@ -273,9 +433,14 @@
                         <div id="status-indicator-dot" class="status-dot"></div>
                         <span id="status-indicator-text">IDLE</span>
                     </div>
-                    <button type="button" id="btn-cancel-download" class="btn-danger" disabled>
-                        ⏹ Cancel Task
-                    </button>
+                    <div class="progress-actions">
+                        <button type="button" id="btn-pause-download" class="btn-amber" disabled>
+                            ⏸ Pause
+                        </button>
+                        <button type="button" id="btn-cancel-download" class="btn-danger" disabled>
+                            ⏹ Cancel Task
+                        </button>
+                    </div>
                 </div>
 
                 <div class="active-task-hero">
@@ -432,7 +597,7 @@
         </section>
 
         <!-- ============================================== -->
-        <!-- TAB 5: CBZ ⇄ PDF CONVERTER -->
+        <!-- TAB 5: CBZ ⇄ PDF CONVERTER (BULK SUPPORTED) -->
         <!-- ============================================== -->
         <section id="tab-converter" class="tab-content">
             <div class="nav-back-bar">
@@ -444,49 +609,64 @@
                 </button>
             </div>
 
-            <div class="search-box-card converter-card">
-                <h3 class="converter-title">CBZ ⇄ PDF Converter</h3>
-                <p class="converter-sub">
-                    Upload any <strong>.cbz</strong> (Comic Book Zip) to convert it into a readable <strong>.pdf</strong>, or upload a <strong>.pdf</strong> to extract all pages into a <strong>.cbz</strong> archive without quality loss.
-                </p>
-
-                <!-- Drag & Drop Area -->
-                <div id="drop-zone" class="drop-zone">
-                    <div class="drop-icon">📄 ⇄ 📦</div>
-                    <div class="drop-title">Drag & drop a .cbz or .pdf file here</div>
-                    <div class="drop-sub">or click to browse from your device</div>
-                    <input type="file" id="converter-file-input" accept=".cbz,.pdf" style="display:none;">
-                    <button type="button" class="btn-secondary" onclick="document.getElementById('converter-file-input').click()">Browse File</button>
+            <!-- Converter Hero / Control Card -->
+            <div class="converter-card">
+                <div class="converter-header">
+                    <div class="converter-badge-row">
+                        <span class="converter-pill pill-indigo">CBZ ➔ PDF</span>
+                        <span class="converter-pill pill-emerald">PDF ➔ CBZ</span>
+                        <span class="converter-pill pill-amber">⚡ Bulk Processing Enabled</span>
+                    </div>
+                    <h2 class="converter-title">CBZ ⇄ PDF Batch Converter</h2>
+                    <p class="converter-sub">
+                        Convert individual files or select multiple <strong>.cbz</strong> (Comic Book Zip) and <strong>.pdf</strong> files at once. All conversions run concurrently with lossless page extraction, real-time progress tracking, and single or bulk ZIP downloads.
+                    </p>
                 </div>
 
-                <!-- Live Progress Card -->
-                <div id="converter-progress-container" class="converter-progress-box" style="display:none;">
-                    <div class="converter-status-title">
-                        <div>
-                            <span id="conv-file-name" class="conv-name">filename.cbz</span>
-                            <span id="conv-target-badge" class="tag tag-target">TO PDF</span>
-                        </div>
-                        <button type="button" id="btn-cancel-conversion" class="btn-danger btn-sm">
-                            ⏹ Cancel Conversion
+                <!-- Modern Drag & Drop Zone -->
+                <div id="drop-zone" class="converter-drop-zone">
+                    <input type="file" id="converter-file-input" accept=".cbz,.pdf" multiple style="display:none;">
+                    <div class="drop-icon-wrap">
+                        <span class="drop-icon-symbol">📂</span>
+                    </div>
+                    <div class="drop-headline">Drag & Drop .cbz or .pdf files here</div>
+                    <div class="drop-caption">or choose files from your computer (select multiple with Shift/Ctrl)</div>
+                    <div class="drop-actions">
+                        <button type="button" class="btn-primary btn-browse" onclick="document.getElementById('converter-file-input').click()">
+                            📁 Select Files to Convert
                         </button>
                     </div>
-
-                    <!-- Progress Bar -->
-                    <div class="progress-bar-wrap" style="margin-top:1rem;margin-bottom:1rem;">
-                        <div class="progress-bar-label">
-                            <span id="conv-stage-text">Processing pages...</span>
-                            <span id="conv-percent-text">0%</span>
-                        </div>
-                        <div class="progress-bar-track" style="height:12px;">
-                            <div id="conv-progress-fill" class="progress-bar-fill" style="width:0%;"></div>
-                        </div>
+                    <div class="drop-supported-tags">
+                        <span class="drop-tag">.CBZ &rarr; .PDF</span>
+                        <span class="drop-tag">.PDF &rarr; .CBZ</span>
+                        <span class="drop-tag">Multiple Files Allowed</span>
                     </div>
+                </div>
+            </div>
 
-                    <div style="display:flex;justify-content:flex-end;margin-top:1rem;">
-                        <a id="btn-download-converted" class="btn-primary" style="display:none;" download>
-                            ⬇ Download Converted File
-                        </a>
+            <!-- Conversion Queue Section -->
+            <div id="converter-queue-container" class="converter-queue-section" style="display:none;">
+                <div class="queue-header-bar">
+                    <div class="queue-header-left">
+                        <h3 class="queue-title">Conversion Queue</h3>
+                        <span id="conv-queue-badge" class="queue-badge">0 files</span>
                     </div>
+                    <div class="queue-header-actions">
+                        <button type="button" id="btn-download-all-zip" class="btn-green-glow" style="display:none;">
+                            📦 Download All as ZIP
+                        </button>
+                        <button type="button" id="btn-cancel-all-conv" class="btn-danger-ghost" style="display:none;">
+                            ⏹ Cancel All
+                        </button>
+                        <button type="button" id="btn-clear-completed" class="btn-secondary" style="display:none;">
+                            🧹 Clear Finished
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Queue Items List -->
+                <div id="converter-queue-list" class="converter-queue-list">
+                    <!-- Queue item cards dynamically inserted here -->
                 </div>
             </div>
         </section>
@@ -581,6 +761,6 @@
     <!-- Toast Notifications Container -->
     <div id="toast-container" class="toast-container"></div>
 
-    <script src="/static/app.js?v=3.4"></script>
+    <script src="/static/app.js?v=3.8"></script>
 </body>
 </html>

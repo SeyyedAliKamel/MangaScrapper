@@ -10,8 +10,15 @@ import threading
 from typing import Optional, List, Callable, Dict, Any
 from PIL import Image
 import img2pdf
-import pikepdf
-import pypdfium2
+try:
+    import pikepdf
+except ImportError:
+    pikepdf = None
+
+try:
+    import pypdfium2
+except ImportError:
+    pypdfium2 = None
 
 def natural_sort_key(s: str):
     """Sort strings containing numbers in natural human order (e.g. 1, 2, 10 instead of 1, 10, 2)."""
@@ -95,8 +102,14 @@ def pdf_to_cbz(
 ) -> str:
     """
     Extract images from a .pdf document and pack them into a .cbz archive with progress updates.
-    Uses pypdfium2 for reliable, high-speed page rendering with pikepdf fallback.
+    Uses pypdfium2 for reliable, high-speed page rendering.
     """
+    if pypdfium2 is None:
+        raise ImportError(
+            "PDF to CBZ conversion requires 'pypdfium2'.\n"
+            "Please install it using: pip install pypdfium2"
+        )
+
     if not os.path.isfile(pdf_path):
         raise FileNotFoundError(f"PDF file not found: {pdf_path}")
 
@@ -245,6 +258,18 @@ class ConversionManager:
                 job.stage = "Cancelling conversion..."
                 return True
         return False
+
+    def cancel_all(self) -> int:
+        """Cancel all active conversion jobs (used during server shutdown)."""
+        cancelled = 0
+        with self.lock:
+            for job in self.jobs.values():
+                if job.status == "running":
+                    job.cancel_requested = True
+                    job.status = "cancelled"
+                    job.stage = "Conversion cancelled on shutdown."
+                    cancelled += 1
+        return cancelled
 
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         with self.lock:

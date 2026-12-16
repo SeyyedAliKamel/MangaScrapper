@@ -8,12 +8,16 @@ if sys.platform == "win32":
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+import asyncio
+import concurrent.futures.thread as _cf_thread
+import signal
 import socket
 import argparse
 import webbrowser
 import threading
 import time
 import uvicorn
+import uvicorn.server
 
 import config
 from providers import (
@@ -26,7 +30,7 @@ from providers import (
 )
 from core.downloader import download_manager
 from core.exporter import save_chapter_as_pdf, save_chapter_as_cbz, combine_chapters_into_cbz
-from core.converter import cbz_to_pdf, pdf_to_cbz
+from core.converter import cbz_to_pdf, pdf_to_cbz, conversion_manager
 
 def find_available_port(host: str, start_port: int = 8000) -> int:
     for p in [start_port, 8080, 8085, 8888, 5000]:
@@ -37,6 +41,110 @@ def find_available_port(host: str, start_port: int = 8000) -> int:
             except OSError:
                 continue
     return start_port
+
+class _GracefulUvicornServer(uvicorn.Server):
+    """Uvicorn server subclass that avoids Python 3.12+/Windows keep-alive deadlocks on Ctrl+C."""
+
+    def handle_exit(self, sig: int, frame) -> None:
+        download_manager.shutdown()
+        conversion_manager.cancel_all()
+        sigbreak = getattr(signal, "SIGBREAK", -1)
+        if self.should_exit and sig in (signal.SIGINT, sigbreak):
+            self.force_exit = True
+        else:
+            self.should_exit = True
+
+    async def shutdown(self, sockets=None) -> None:
+        uvicorn.server.logger.info("Shutting down")
+        download_manager.shutdown()
+        conversion_manager.cancel_all()
+
+        # Stop accepting new connections first.
+        for srv in getattr(self, "servers", []):
+            srv.close()
+        for sock in sockets or []:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+        # Close active HTTP keep-alive connections BEFORE server.wait_closed(),
+        # because Python 3.12+ wait_closed() waits for all client connections to drop.
+        for connection in list(self.server_state.connections):
+            try:
+                connection.shutdown()
+            except Exception:
+                pass
+        await asyncio.sleep(0.05)
+
+        grace_timeout = float(self.config.timeout_graceful_shutdown or 1.5)
+        try:
+            await asyncio.wait_for(
+                self._wait_tasks_to_complete(),
+                timeout=grace_timeout,
+            )
+        except asyncio.TimeoutError:
+            uvicorn.server.logger.warning(
+                "Cancel %s running task(s), graceful shutdown timeout exceeded",
+                len(self.server_state.tasks),
+            )
+            for t in list(self.server_state.tasks):
+                t.cancel()
+
+        # Force-close any stubborn keep-alive transports so wait_closed() cannot hang.
+        for connection in list(self.server_state.connections):
+            transport = getattr(connection, "transport", None)
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+
+        for srv in getattr(self, "servers", []):
+            try:
+                await asyncio.wait_for(srv.wait_closed(), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
+
+        if not self.force_exit:
+            try:
+                await asyncio.wait_for(self.lifespan.shutdown(), timeout=1.5)
+            except asyncio.TimeoutError:
+                pass
+
+
+def _wait_or_force_exit_workers(grace_seconds: float = 1.5) -> None:
+    """Wait briefly for active worker/pool threads to unwind cleanly after Ctrl+C, then force exit if stuck."""
+    deadline = time.monotonic() + grace_seconds
+    current = threading.current_thread()
+
+    def _blocking_threads():
+        non_daemon = {
+            t for t in threading.enumerate()
+            if t is not current and t.is_alive() and not t.daemon
+        }
+        pool_threads = {
+            t for t in list(_cf_thread._threads_queues.keys())
+            if t.is_alive()
+        }
+        return non_daemon | pool_threads
+
+    while time.monotonic() < deadline:
+        worker = download_manager.worker_thread
+        worker_busy = worker is not None and worker.is_alive() and download_manager.repack_lock.locked()
+        if not _blocking_threads() and not worker_busy:
+            return
+        time.sleep(0.05)
+
+    # Flush buffers before exiting if threads are still blocked on network I/O
+    if _blocking_threads():
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        os._exit(0)
+
 
 def run_web_server(host: str = "127.0.0.1", port: int = 8000, open_browser: bool = True):
     port = find_available_port(host, port)
@@ -56,7 +164,23 @@ def run_web_server(host: str = "127.0.0.1", port: int = 8000, open_browser: bool
         threading.Thread(target=opener, daemon=True).start()
 
     from server.app import app
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    cfg = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="info",
+        timeout_graceful_shutdown=2,
+    )
+    srv = _GracefulUvicornServer(cfg)
+    try:
+        srv.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        download_manager.shutdown()
+        conversion_manager.cancel_all()
+        if srv.should_exit or srv.force_exit:
+            _wait_or_force_exit_workers(grace_seconds=1.5)
 
 def run_cli_mode(target: str, provider_name: str = "mangadex", limit_chapters: int = None):
     print(f"Resolving '{target}' with provider '{provider_name}'...")
@@ -97,19 +221,24 @@ def run_cli_mode(target: str, provider_name: str = "mangadex", limit_chapters: i
 
     # Print progress to console
     last_msg = ""
-    while True:
-        state = download_manager.get_state()
-        status = state["status"]
-        if state["logs"]:
-            latest = state["logs"][-1]["message"]
-            if latest != last_msg:
-                print(f"[{state['logs'][-1]['time']}] {latest}")
-                last_msg = latest
+    try:
+        while True:
+            state = download_manager.get_state()
+            status = state["status"]
+            if state["logs"]:
+                latest = state["logs"][-1]["message"]
+                if latest != last_msg:
+                    print(f"[{state['logs'][-1]['time']}] {latest}")
+                    last_msg = latest
 
-        if status in ("completed", "cancelled", "error"):
-            print(f"\nDownload finished with status: {status.upper()}")
-            break
-        time.sleep(1)
+            if status in ("completed", "cancelled", "error"):
+                print(f"\nDownload finished with status: {status.upper()}")
+                break
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nInterrupted by user. Stopping download...")
+        download_manager.shutdown()
+        _wait_or_force_exit_workers(grace_seconds=1.5)
 
 def main():
     parser = argparse.ArgumentParser(description="MangaScrapper Pro - Multi-source Manga Downloader & Reader")

@@ -6,7 +6,8 @@ from core.comick_meta import get_comick_metadata
 
 class ComickProvider(BaseMangaProvider):
     name = "comick"
-    display_name = "ComicK (Covers & Catalog)"
+    display_name = "ComicK (Discontinued)"
+    is_active = False
     domains = ["comick.io", "comick.dev", "comick.cc", "comick.app"]
     api_base = "https://api.comick.dev"
 

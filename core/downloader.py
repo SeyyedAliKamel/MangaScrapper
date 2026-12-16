@@ -10,7 +10,7 @@ from typing import List, Dict, Any, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from PIL import Image
 
-from providers.base import BaseMangaProvider, ChapterInfo, parse_chapter_number
+from providers.base import BaseMangaProvider, ChapterInfo, SHUTDOWN_EVENT, parse_chapter_number
 from core.exporter import (
     save_chapter_as_cbz,
     save_chapter_as_pdf,
@@ -54,9 +54,11 @@ class DownloadManager:
         self.lock = threading.RLock()
         self.failed_lock = threading.RLock()
         self.repack_lock = threading.Lock()
-        self.status = "idle"  # idle, running, completed, cancelled, error
+        self.status = "idle"  # idle, running, paused, completed, cancelled, error
         self.stage = ""
         self.cancel_requested = False
+        self.pause_event = threading.Event()
+        self.pause_event.set()  # Set = unpaused / running freely
         self.current_job_id = ""
         self.current_manga_title = ""
         self.current_manga_cover = ""
@@ -116,13 +118,60 @@ class DownloadManager:
                 "resolved_count": resolved_count,
             }
 
+    def pause(self) -> bool:
+        with self.lock:
+            if self.status != "running":
+                return False
+            self.pause_event.clear()
+            self.status = "paused"
+            chap_note = f"Chapter {self.current_chapter_num}" if self.current_chapter_num else "task"
+            self.stage = f"Paused ({chap_note}) — click Continue to resume"
+        self.log("Download paused by user.", level="warning")
+        return True
+
+    def resume(self) -> bool:
+        with self.lock:
+            if self.status != "paused":
+                return False
+            self.status = "running"
+            chap_note = f"Chapter {self.current_chapter_num}" if self.current_chapter_num else "task"
+            self.stage = f"Resuming {chap_note}..."
+            self.pause_event.set()
+        self.log("Download resumed by user.", level="info")
+        return True
+
+    def _wait_if_paused(self) -> bool:
+        """Block cleanly while paused. Returns False if cancelled."""
+        while not self.pause_event.is_set():
+            if self.cancel_requested:
+                return False
+            self.pause_event.wait(timeout=0.25)
+        return not self.cancel_requested
+
     def cancel(self):
         with self.lock:
-            if self.status in ("running", "idle"):
+            if self.status in ("running", "paused", "idle"):
                 self.cancel_requested = True
+                self.pause_event.set()
                 self.status = "cancelled"
                 self.stage = "Cancellation requested"
         self.log("Cancellation requested by user. Aborting all operations...", level="warning")
+
+    def shutdown(self):
+        """Abort any active or paused download immediately when the server/CLI exits."""
+        SHUTDOWN_EVENT.set()
+        was_active = False
+        with self.lock:
+            if self.status in ("running", "paused"):
+                was_active = True
+                self.cancel_requested = True
+                self.pause_event.set()
+                self.status = "cancelled"
+                self.stage = "Download stopped on exit"
+            else:
+                self.pause_event.set()
+        if was_active:
+            self.log("Server shutting down — aborting active download...", level="warning")
 
     def dismiss_failed(self, failed_id: Optional[str] = None, resolved_only: bool = False):
         with self.failed_lock:
@@ -142,8 +191,10 @@ class DownloadManager:
     def _claim_for_retry(self, failed_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Atomically mark an entry as retrying so two requests never retry the same page."""
         with self.lock:
-            job_running = self.status == "running"
+            job_running = self.status in ("running", "paused")
+            is_paused = self.status == "paused"
             running_job = self.current_job_id
+            active_chap = str(self.current_chapter_num)
 
         with self.failed_lock:
             entry = next((f for f in self.failed_pages if f.get("id") == failed_id), None)
@@ -153,8 +204,9 @@ class DownloadManager:
                 return None, "This page is already being retried"
             if entry.get("status") == "resolved":
                 return None, "This page is already recovered"
-            if job_running and entry.get("job_id") == running_job:
-                return None, "Wait for the current download to finish before retrying its pages"
+            # Allow retrying finished chapters (or any chapter when paused); only block the actively writing chapter
+            if job_running and not is_paused and entry.get("job_id") == running_job and str(entry.get("chapter_num")) == active_chap:
+                return None, "Wait for this chapter to finish downloading before retrying its pages"
             entry["status"] = "retrying"
             return entry, None
 
@@ -235,18 +287,21 @@ class DownloadManager:
         skipped = 0
         to_repack: Dict[str, Dict[str, Any]] = {}
 
-        for item in targets:
-            res = self.retry_single_page(item["id"], repack=False)
-            if res.get("success"):
-                succeeded += 1
-                to_repack[item["chap_folder"]] = item
-            elif res.get("error") in (
-                "This page is already being retried",
-                "This page is already recovered",
-            ):
-                skipped += 1
-            else:
-                failed += 1
+        if targets:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                results = list(executor.map(lambda it: (it, self.retry_single_page(it["id"], repack=False)), targets))
+            for item, res in results:
+                if res.get("success"):
+                    succeeded += 1
+                    to_repack[item["chap_folder"]] = item
+                elif res.get("error") in (
+                    "This page is already being retried",
+                    "This page is already recovered",
+                    "Wait for this chapter to finish downloading before retrying its pages",
+                ):
+                    skipped += 1
+                else:
+                    failed += 1
 
         # Repack each touched chapter once instead of once per page
         for entry in to_repack.values():
@@ -367,11 +422,12 @@ class DownloadManager:
         append_to_cbz: Optional[str] = None,
     ) -> bool:
         with self.lock:
-            if self.status == "running":
+            if self.status in ("running", "paused"):
                 return False
             self.status = "running"
             self.stage = "Starting download..."
             self.cancel_requested = False
+            self.pause_event.set()
             self.current_job_id = uuid.uuid4().hex
             self.current_manga_title = custom_title.strip() if custom_title and custom_title.strip() else manga_title
             self.current_manga_cover = manga_cover
@@ -432,10 +488,11 @@ class DownloadManager:
             self.log(f"Starting download for '{effective_series}' ({len(chapters)} chapters) from {provider.display_name}")
 
             chapters_with_images = []
+            chapter_folders_map: Dict[str, str] = {}
             folders_to_clean = []
 
             for chap in chapters:
-                if self.cancel_requested:
+                if not self._wait_if_paused() or self.cancel_requested:
                     with self.lock:
                         self.status = "cancelled"
                         self.stage = "Download stopped by user."
@@ -505,7 +562,7 @@ class DownloadManager:
                 downloaded_image_paths = []
 
                 def download_single_page(idx: int, url: str) -> Tuple[Optional[str], Optional[str]]:
-                    if self.cancel_requested:
+                    if not self._wait_if_paused() or self.cancel_requested:
                         return (None, "Cancelled")
 
                     # Check if page already exists in current or legacy folder
@@ -522,15 +579,24 @@ class DownloadManager:
                         if self.cancel_requested:
                             return (None, "Cancelled")
                         provider.download_image(url, img_path)
-                        if os.path.exists(img_path) and os.path.getsize(img_path) > 100:
+                        if _is_valid_image(img_path):
                             return (img_path, None)
+                        try:
+                            os.remove(img_path)
+                        except OSError:
+                            pass
                         return (None, "Downloaded image file is empty or corrupted")
                     except Exception as err:
                         if not self.cancel_requested:
                             self.log(f"Page {idx} failed: {err}", level="error")
                         return (None, str(err))
 
-                with ThreadPoolExecutor(max_workers=max(1, page_concurrency)) as executor:
+                effective_concurrency = max(
+                    1,
+                    min(page_concurrency, getattr(provider, "recommended_concurrency", page_concurrency)),
+                )
+                executor = ThreadPoolExecutor(max_workers=effective_concurrency)
+                try:
                     future_to_info = {
                         executor.submit(download_single_page, i, u): (i, u)
                         for i, u in enumerate(page_urls, start=1)
@@ -587,7 +653,10 @@ class DownloadManager:
 
                         with self.lock:
                             self.completed_pages += 1
-                            self.stage = f"Downloading Chapter {chap_num} ({self.completed_pages}/{self.total_pages} pages)..."
+                            if self.status != "paused":
+                                self.stage = f"Downloading Chapter {chap_num} ({self.completed_pages}/{self.total_pages} pages)..."
+                finally:
+                    executor.shutdown(wait=not self.cancel_requested, cancel_futures=True)
 
                 if self.cancel_requested:
                     with self.lock:
@@ -599,6 +668,7 @@ class DownloadManager:
                 downloaded_image_paths.sort(key=_page_num_from_path)
 
                 if downloaded_image_paths:
+                    chapter_folders_map[chap_num] = chap_folder
                     chapters_with_images.append((chap_num, downloaded_image_paths))
 
                     if save_pdf and (not os.path.exists(pdf_path) or os.path.getsize(pdf_path) == 0):
@@ -643,6 +713,14 @@ class DownloadManager:
                 return
 
             if (combine_cbz or append_to_cbz) and chapters_with_images:
+                # Re-scan chapter folders on disk so any pages recovered mid-job via retry are included
+                refreshed_chapters = []
+                for c_num, orig_imgs in chapters_with_images:
+                    fld = chapter_folders_map.get(c_num)
+                    disk_imgs = self._chapter_images(fld) if (fld and os.path.isdir(fld)) else []
+                    refreshed_chapters.append((c_num, disk_imgs if disk_imgs else orig_imgs))
+                chapters_with_images = refreshed_chapters
+
                 with self.lock:
                     self.stage = f"Combining {len(chapters_with_images)} chapters into archive..."
                 self.log(f"Processing {len(chapters_with_images)} chapters for archive...")

@@ -1,8 +1,21 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any
+import random
+import threading
+import time
 import requests
 import os
+
+# Signalled when the application is shutting down so retry sleeps abort promptly
+SHUTDOWN_EVENT = threading.Event()
+
+
+def interruptible_sleep(seconds: float) -> bool:
+    """Sleep up to ``seconds``, returning True if aborted by application shutdown."""
+    if seconds <= 0:
+        return SHUTDOWN_EVENT.is_set()
+    return SHUTDOWN_EVENT.wait(timeout=seconds)
 
 @dataclass
 class MangaSearchResult:
@@ -73,10 +86,52 @@ def parse_chapter_number(chap_str: Any) -> float:
     return 999999.0
 
 
+def normalize_title_key(text: str) -> str:
+    """Lowercase title/query with apostrophes collapsed and punctuation stripped."""
+    import re
+    no_apos = re.sub(r"['’`]", "", (text or "").lower())
+    return re.sub(r"[^\w\s]", " ", no_apos).strip()
+
+
+def apostrophe_query_variants(query: str) -> List[str]:
+    """
+    Generate fallback search queries when sites store curly apostrophes (’)
+    or fail on missing apostrophes (e.g. "No Man's Land" / "No Mans Land").
+    """
+    import re
+    variants: List[str] = []
+    cleaned = (query or "").strip()
+    if "'" in cleaned:
+        curly = cleaned.replace("'", "’")
+        if curly not in variants:
+            variants.append(curly)
+
+    words = cleaned.split()
+    if len(words) >= 2:
+        # Longest prefix before any word containing an apostrophe or possessive-like trailing 's'
+        prefix_words = []
+        for idx, w in enumerate(words):
+            if "'" in w or "’" in w or (0 < idx < len(words) - 1 and len(w) > 2 and w.lower().endswith("s")):
+                # Include stem if it was e.g. "Man's" -> "Man"
+                stem = re.sub(r"(?:['’]s?|s)$", "", w, flags=re.IGNORECASE)
+                if stem and len(stem) >= 2:
+                    prefix_words.append(stem)
+                break
+            prefix_words.append(w)
+        prefix = " ".join(prefix_words).strip()
+        if prefix and prefix.lower() != cleaned.lower() and prefix not in variants:
+            variants.append(prefix)
+
+    return variants
+
+
 class BaseMangaProvider(ABC):
     name: str = "base"
     display_name: str = "Base Provider"
     domains: List[str] = []
+    recommended_concurrency: int = 4
+
+    _TRANSIENT_STATUSES = {429, 500, 502, 503, 504, 520, 521, 522, 524}
 
     def __init__(self):
         self.session = requests.Session()
@@ -87,6 +142,17 @@ class BaseMangaProvider(ABC):
                 "Chrome/124.0.0.0 Safari/537.36"
             )
         })
+        self._thread_local = threading.local()
+
+    def _get_worker_session(self) -> requests.Session:
+        """Return a thread-local Session cloned from self.session headers/cookies."""
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(self.session.headers)
+            sess.cookies.update(self.session.cookies)
+            self._thread_local.session = sess
+        return sess
 
     def can_handle_url(self, url: str) -> bool:
         lowered = url.lower()
@@ -117,14 +183,56 @@ class BaseMangaProvider(ABC):
         """Fetch image URLs for a chapter."""
         pass
 
-    def download_image(self, url: str, output_path: str, referer: Optional[str] = None) -> bool:
-        """Download an image to output_path."""
+    def download_image(self, url: str, output_path: str, referer: Optional[str] = None, max_retries: int = 4) -> bool:
+        """Download an image to output_path with thread-safe sessions and exponential backoff retries."""
         headers = {}
         if referer:
             headers["Referer"] = referer
-        resp = self.session.get(url, headers=headers, timeout=30)
-        resp.raise_for_status()
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        with open(output_path, "wb") as f:
-            f.write(resp.content)
-        return True
+
+        sess = self._get_worker_session()
+        last_exc: Optional[Exception] = None
+
+        for attempt in range(max_retries):
+            if SHUTDOWN_EVENT.is_set():
+                raise InterruptedError("Download aborted during shutdown")
+            try:
+                resp = sess.get(url, headers=headers, timeout=30)
+                if resp.status_code in self._TRANSIENT_STATUSES:
+                    last_exc = requests.HTTPError(
+                        f"{resp.status_code} Server Error for url: {url}",
+                        response=resp,
+                    )
+                    if attempt < max_retries - 1:
+                        retry_after = resp.headers.get("Retry-After")
+                        delay = float(retry_after) if (retry_after and retry_after.isdigit()) else (0.55 * (2 ** attempt) + random.uniform(0.05, 0.35))
+                        if interruptible_sleep(min(delay, 8.0)):
+                            raise InterruptedError("Download aborted during shutdown")
+                        continue
+                    resp.raise_for_status()
+
+                resp.raise_for_status()
+                content_type = resp.headers.get("content-type", "").lower()
+                if "text/html" in content_type or not resp.content:
+                    last_exc = ValueError(f"Invalid image response ({content_type or 'empty'}) for {url}")
+                    if attempt < max_retries - 1:
+                        if interruptible_sleep(0.55 * (2 ** attempt)):
+                            raise InterruptedError("Download aborted during shutdown")
+                        continue
+                    raise last_exc
+
+                os.makedirs(os.path.dirname(output_path), exist_ok=True)
+                with open(output_path, "wb") as f:
+                    f.write(resp.content)
+                return True
+            except requests.RequestException as exc:
+                last_exc = exc
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if attempt < max_retries - 1 and (status is None or status in self._TRANSIENT_STATUSES):
+                    if interruptible_sleep(0.55 * (2 ** attempt) + random.uniform(0.05, 0.35)):
+                        raise InterruptedError("Download aborted during shutdown")
+                    continue
+                raise
+
+        if last_exc:
+            raise last_exc
+        return False

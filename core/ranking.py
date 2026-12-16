@@ -16,8 +16,12 @@ def compute_relevance(title: str, query: str, original_rank: int = 0) -> float:
     if t == q:
         return 2000.0 - (original_rank * 1.0)
 
-    t_clean = re.sub(r"[^\w\s]", " ", t)
-    q_clean = re.sub(r"[^\w\s]", " ", q)
+    # Collapse apostrophes before stripping punctuation so "Man's" == "Mans" == "Man’s"
+    t_no_apos = re.sub(r"['’`]", "", t)
+    q_no_apos = re.sub(r"['’`]", "", q)
+
+    t_clean = re.sub(r"[^\w\s]", " ", t_no_apos)
+    q_clean = re.sub(r"[^\w\s]", " ", q_no_apos)
     t_words = t_clean.split()
     q_words = q_clean.split()
 

@@ -9,6 +9,13 @@ let downloadPollInterval = null;
 let currentHGallery = null;
 let currentHChapters = [];
 
+let currentManhwa = null;
+let currentManhwaChapters = [];
+let selectedManhwaChapterIds = new Set();
+let manhwaSortAsc = true;
+let manhwaFilterText = '';
+let manhwaRatingMode = 'all';
+
 let activeConversionJobId = null;
 let conversionPollInterval = null;
 
@@ -23,10 +30,12 @@ document.addEventListener('DOMContentLoaded', () => {
     initTabs();
     initReturnButtons();
     loadProviders();
+    loadManhwaProviders();
     loadConfig();
     startDownloadStatusPolling();
     loadLibrary();
     initConverter();
+    initManhwaSearch();
     initHSearch();
     initFailedRecoveryControls();
     initLogControls();
@@ -67,6 +76,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const btnStartDownload = document.getElementById('btn-start-download');
     if (btnStartDownload) btnStartDownload.addEventListener('click', startMangaDownloadJob);
+
+    const btnPauseDownload = document.getElementById('btn-pause-download');
+    if (btnPauseDownload) btnPauseDownload.addEventListener('click', togglePauseDownloadJob);
 
     const btnCancelDownload = document.getElementById('btn-cancel-download');
     if (btnCancelDownload) btnCancelDownload.addEventListener('click', cancelDownloadJob);
@@ -143,6 +155,12 @@ function initTabs() {
                 document.body.classList.add('theme-aura-dark');
             } else {
                 document.body.classList.remove('theme-aura-dark');
+            }
+
+            if (targetId === 'tab-manhwa') {
+                document.body.classList.add('theme-manhwa-dark');
+            } else {
+                document.body.classList.remove('theme-manhwa-dark');
             }
 
             if (targetId === 'tab-library') {
@@ -580,6 +598,470 @@ async function startMangaDownloadJob() {
 }
 
 // ==========================================
+// 2b. Dedicated Manhwa / Webtoon Search (All & 18+)
+// ==========================================
+async function loadManhwaProviders() {
+    try {
+        const resp = await fetch('/api/manhwa/providers');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const select = document.getElementById('manhwa-search-provider');
+        if (!select || !data.providers) return;
+
+        select.innerHTML = '<option value="all">🌐 All Manhwa Sources</option>';
+        data.providers.forEach(p => {
+            const opt = document.createElement('option');
+            opt.value = p.id;
+            opt.textContent = p.name;
+            select.appendChild(opt);
+        });
+    } catch (err) {
+        console.error('Failed to load manhwa providers:', err);
+    }
+}
+
+function initManhwaSearch() {
+    const form = document.getElementById('manhwa-search-form');
+    if (!form) return;
+
+    form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const query = document.getElementById('manhwa-search-input').value.trim();
+        if (query) performManhwaSearch(query);
+    });
+
+    // Rating toggle pills (All / 18+ Adult Only / SFW Only)
+    document.querySelectorAll('.manhwa-rating-pill').forEach(pill => {
+        pill.addEventListener('click', () => {
+            document.querySelectorAll('.manhwa-rating-pill').forEach(p => p.classList.remove('active'));
+            pill.classList.add('active');
+            manhwaRatingMode = pill.dataset.rating || 'all';
+
+            const currentQuery = document.getElementById('manhwa-search-input')?.value.trim();
+            if (currentQuery) {
+                performManhwaSearch(currentQuery);
+            } else if (manhwaRatingMode === 'adult') {
+                document.getElementById('manhwa-search-input').value = 'mature';
+                performManhwaSearch('mature');
+            }
+        });
+    });
+
+    // Quick browse pills
+    document.querySelectorAll('.manhwa-quick-tag-pill').forEach(pill => {
+        pill.addEventListener('click', () => {
+            const q = pill.dataset.query;
+            document.getElementById('manhwa-search-input').value = q;
+            performManhwaSearch(q);
+        });
+    });
+
+    const backToManhwa = () => {
+        document.getElementById('manhwa-detail-view').classList.remove('active');
+        document.getElementById('manhwa-results-section').style.display = 'block';
+    };
+    const btnBack = document.getElementById('btn-back-to-manhwa-results');
+    if (btnBack) btnBack.addEventListener('click', backToManhwa);
+    const btnBottomBack = document.getElementById('btn-manhwa-bottom-back');
+    if (btnBottomBack) btnBottomBack.addEventListener('click', backToManhwa);
+
+    const btnSelAll = document.getElementById('btn-manhwa-select-all');
+    if (btnSelAll) btnSelAll.addEventListener('click', () => {
+        getVisibleManhwaChapters().forEach(c => selectedManhwaChapterIds.add(c.id));
+        renderManhwaChaptersGrid();
+    });
+
+    const btnDeselAll = document.getElementById('btn-manhwa-deselect-all');
+    if (btnDeselAll) btnDeselAll.addEventListener('click', () => {
+        if (manhwaFilterText) {
+            getVisibleManhwaChapters().forEach(c => selectedManhwaChapterIds.delete(c.id));
+        } else {
+            selectedManhwaChapterIds.clear();
+        }
+        renderManhwaChaptersGrid();
+    });
+
+    const btnInv = document.getElementById('btn-manhwa-invert-selection');
+    if (btnInv) btnInv.addEventListener('click', () => {
+        getVisibleManhwaChapters().forEach(c => {
+            if (selectedManhwaChapterIds.has(c.id)) selectedManhwaChapterIds.delete(c.id);
+            else selectedManhwaChapterIds.add(c.id);
+        });
+        renderManhwaChaptersGrid();
+    });
+
+    const btnSort = document.getElementById('btn-manhwa-toggle-sort');
+    if (btnSort) btnSort.addEventListener('click', () => {
+        manhwaSortAsc = !manhwaSortAsc;
+        btnSort.textContent = manhwaSortAsc ? '⇅ Order: Low to High' : '⇅ Order: High to Low';
+        renderManhwaChaptersGrid();
+    });
+
+    const filterInput = document.getElementById('manhwa-filter-chapters-input');
+    if (filterInput) {
+        filterInput.addEventListener('input', (e) => {
+            manhwaFilterText = e.target.value.trim().toLowerCase();
+            renderManhwaChaptersGrid();
+        });
+    }
+
+    const btnRange = document.getElementById('btn-manhwa-apply-range');
+    if (btnRange) btnRange.addEventListener('click', applyManhwaChapterRange);
+
+    const customNameEl = document.getElementById('manhwa-opt-custom-name');
+    if (customNameEl) customNameEl.addEventListener('input', updateManhwaNamingPreview);
+    const includeRangeEl = document.getElementById('manhwa-opt-include-range');
+    if (includeRangeEl) includeRangeEl.addEventListener('change', updateManhwaNamingPreview);
+
+    const btnStartDl = document.getElementById('btn-manhwa-start-download');
+    if (btnStartDl) btnStartDl.addEventListener('click', startManhwaDownloadJob);
+}
+
+async function performManhwaSearch(query) {
+    const btn = document.getElementById('manhwa-search-btn');
+    const originalText = btn.innerHTML;
+    btn.innerHTML = '<span>⏳</span> Searching...';
+    btn.disabled = true;
+
+    const providerSelect = document.getElementById('manhwa-search-provider');
+    const provider = providerSelect ? providerSelect.value : 'all';
+
+    const resultsGrid = document.getElementById('manhwa-results-grid');
+    resultsGrid.innerHTML = '<div style="color:var(--text-muted);grid-column:1/-1;text-align:center;padding:2.5rem;">Searching manhwa & 18+ sources...</div>';
+    document.getElementById('manhwa-results-section').style.display = 'block';
+    document.getElementById('manhwa-detail-view').classList.remove('active');
+
+    try {
+        if (query.startsWith('http://') || query.startsWith('https://')) {
+            const resolveResp = await fetch('/api/manhwa/resolve', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ query_or_url: query, provider: provider !== 'all' ? provider : null })
+            });
+            if (resolveResp.ok) {
+                const data = await resolveResp.json();
+                btn.innerHTML = originalText;
+                btn.disabled = false;
+                showManhwaDetails(data.manhwa, data.provider, data.chapters);
+                return;
+            }
+        }
+
+        const resp = await fetch(
+            `/api/manhwa/search?q=${encodeURIComponent(query)}&provider=${encodeURIComponent(provider)}&rating=${encodeURIComponent(manhwaRatingMode)}&limit=24`
+        );
+        const data = await resp.json();
+
+        resultsGrid.innerHTML = '';
+        if (!data.results || data.results.length === 0) {
+            resultsGrid.innerHTML = '<div style="color:var(--text-muted);grid-column:1/-1;text-align:center;padding:2.5rem;">No manhwa found. Try another title, switch rating filter, or paste a Toonily / Manhwa18.cc / MangaDex URL.</div>';
+            return;
+        }
+
+        data.results.forEach(item => {
+            const card = document.createElement('div');
+            card.className = 'manga-card';
+
+            const coverUrl = item.cover_url || 'https://via.placeholder.com/240x360?text=Manhwa';
+            const isAdult = Boolean(item.extra && item.extra.is_adult);
+            card.innerHTML = `
+                <div class="manga-card-cover-wrap">
+                    <img src="${coverUrl}" class="manga-card-cover" alt="${escapeHtml(item.title)}" onerror="this.src='https://via.placeholder.com/240x360?text=No+Cover'">
+                    ${isAdult ? '<span class="card-adult-pill">18+</span>' : ''}
+                    <span class="card-provider-pill">${escapeHtml(item.provider)}</span>
+                </div>
+                <div class="manga-card-body">
+                    <div class="manga-card-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+                    <div class="manga-card-meta">
+                        <span style="color:${isAdult ? '#fb7185' : 'var(--text-dim)'};font-weight:${isAdult ? '600' : '400'};">${isAdult ? '18+ Adult' : escapeHtml(item.status || 'Manhwa')}</span>
+                        <span>${item.latest_chapter ? escapeHtml(String(item.latest_chapter)) : ''}</span>
+                    </div>
+                </div>
+            `;
+            card.addEventListener('click', () => loadManhwaDetails(item));
+            resultsGrid.appendChild(card);
+        });
+    } catch (err) {
+        resultsGrid.innerHTML = `<div style="color:var(--danger);grid-column:1/-1;text-align:center;padding:2.5rem;">Error: ${escapeHtml(err.message)}</div>`;
+    } finally {
+        btn.innerHTML = originalText;
+        btn.disabled = false;
+    }
+}
+
+async function loadManhwaDetails(item) {
+    const detailView = document.getElementById('manhwa-detail-view');
+    detailView.classList.add('active');
+    document.getElementById('manhwa-results-section').style.display = 'none';
+
+    document.getElementById('manhwa-detail-title').textContent = item.title;
+    document.getElementById('manhwa-detail-provider').textContent = (item.provider || 'MANHWA').toUpperCase();
+    document.getElementById('manhwa-detail-cover').src = item.cover_url || 'https://via.placeholder.com/240x360?text=Manhwa';
+    document.getElementById('manhwa-detail-desc').textContent = item.description || 'Loading details...';
+    document.getElementById('manhwa-detail-tags').innerHTML = '';
+    document.getElementById('manhwa-chapters-grid').innerHTML = '<div style="color:var(--text-muted);padding:1.5rem;">Fetching manhwa chapters...</div>';
+    document.getElementById('manhwa-selected-count-badge').textContent = 'Loading...';
+
+    currentManhwa = item;
+    currentManhwaChapters = [];
+    selectedManhwaChapterIds.clear();
+
+    const customNameEl = document.getElementById('manhwa-opt-custom-name');
+    if (customNameEl) {
+        customNameEl.value = '';
+        customNameEl.placeholder = item.title || 'Manhwa Title';
+    }
+
+    try {
+        const resolveTarget = item.url || item.id;
+        const resp = await fetch('/api/manhwa/resolve', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query_or_url: String(resolveTarget), provider: item.provider })
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || 'Could not resolve manhwa');
+
+        showManhwaDetails(data.manhwa || item, data.provider || item.provider, data.chapters || []);
+    } catch (err) {
+        document.getElementById('manhwa-chapters-grid').innerHTML = `<div style="color:var(--danger);padding:1.5rem;">Failed to load chapters: ${escapeHtml(err.message)}</div>`;
+    }
+}
+
+function showManhwaDetails(manhwa, provider, chapters) {
+    manhwa.provider = provider || manhwa.provider;
+    currentManhwa = manhwa;
+    currentManhwaChapters = chapters || [];
+    selectedManhwaChapterIds.clear();
+
+    const detailView = document.getElementById('manhwa-detail-view');
+    detailView.classList.add('active');
+    document.getElementById('manhwa-results-section').style.display = 'none';
+
+    document.getElementById('manhwa-detail-title').textContent = manhwa.title;
+    document.getElementById('manhwa-detail-provider').textContent = (manhwa.provider || 'MANHWA').toUpperCase();
+    document.getElementById('manhwa-detail-cover').src = manhwa.cover_url || 'https://via.placeholder.com/240x360?text=Manhwa';
+    document.getElementById('manhwa-detail-desc').textContent = manhwa.description || 'No description provided.';
+
+    const isAdult = Boolean(manhwa.extra && manhwa.extra.is_adult);
+    const accentBadge = document.getElementById('manhwa-detail-accent-badge');
+    if (accentBadge) accentBadge.textContent = isAdult ? '18+ ADULT MANHWA' : 'MANHWA • WEBTOON';
+
+    const ratingTag = document.getElementById('manhwa-detail-rating-tag');
+    if (ratingTag) {
+        if (isAdult) {
+            ratingTag.style.display = 'inline-block';
+            ratingTag.textContent = '🔞 18+ MATURE';
+            ratingTag.style.color = '#fb7185';
+            ratingTag.style.borderColor = 'rgba(244, 63, 94, 0.45)';
+        } else {
+            ratingTag.style.display = 'none';
+        }
+    }
+
+    const tagsEl = document.getElementById('manhwa-detail-tags');
+    if (tagsEl) {
+        tagsEl.innerHTML = '';
+        const genres = (manhwa.extra && Array.isArray(manhwa.extra.genres)) ? manhwa.extra.genres : [];
+        genres.forEach(g => {
+            const pill = document.createElement('span');
+            pill.className = 'h-tag-item';
+            pill.textContent = g;
+            tagsEl.appendChild(pill);
+        });
+    }
+
+    const customNameEl = document.getElementById('manhwa-opt-custom-name');
+    if (customNameEl) {
+        customNameEl.value = '';
+        customNameEl.placeholder = manhwa.title || 'Manhwa Title';
+    }
+
+    renderManhwaChaptersGrid();
+    updateManhwaNamingPreview();
+}
+
+function getVisibleManhwaChapters() {
+    if (!manhwaFilterText) return currentManhwaChapters;
+    return currentManhwaChapters.filter(c => {
+        const chapStr = String(c.chapter_num || '').toLowerCase();
+        const titleStr = String(c.title || '').toLowerCase();
+        return chapStr.includes(manhwaFilterText) || titleStr.includes(manhwaFilterText);
+    });
+}
+
+function renderManhwaChaptersGrid() {
+    const container = document.getElementById('manhwa-chapters-grid');
+    if (!container) return;
+    container.innerHTML = '';
+
+    if (currentManhwaChapters.length === 0) {
+        container.innerHTML = '<div style="color:var(--text-muted);padding:1.5rem;">No chapters found.</div>';
+        updateManhwaSelectionCount();
+        return;
+    }
+
+    let chaptersToDisplay = [...currentManhwaChapters].sort((a, b) => {
+        const diff = parseChapterNum(a) - parseChapterNum(b);
+        return manhwaSortAsc ? diff : -diff;
+    });
+
+    if (manhwaFilterText) {
+        const visibleIds = new Set(getVisibleManhwaChapters().map(c => c.id));
+        chaptersToDisplay = chaptersToDisplay.filter(c => visibleIds.has(c.id));
+    }
+
+    if (chaptersToDisplay.length === 0) {
+        container.innerHTML = '<div style="color:var(--text-muted);padding:1.5rem;">No chapters match your filter.</div>';
+        updateManhwaSelectionCount();
+        return;
+    }
+
+    chaptersToDisplay.forEach(chap => {
+        const isSelected = selectedManhwaChapterIds.has(chap.id);
+        const item = document.createElement('div');
+        item.className = 'chapter-pill' + (isSelected ? ' selected' : '');
+        item.innerHTML = `
+            <span class="chapter-pill-num">Ch. ${escapeHtml(chap.chapter_num)}</span>
+            <span class="chapter-pill-title" title="${escapeHtml(chap.title || '')}">${escapeHtml(chap.title || '')}</span>
+            <span style="font-size:0.75rem;">${isSelected ? '✓' : ''}</span>
+        `;
+
+        item.addEventListener('click', () => {
+            if (selectedManhwaChapterIds.has(chap.id)) {
+                selectedManhwaChapterIds.delete(chap.id);
+                item.classList.remove('selected');
+                item.querySelector('span:last-child').textContent = '';
+            } else {
+                selectedManhwaChapterIds.add(chap.id);
+                item.classList.add('selected');
+                item.querySelector('span:last-child').textContent = '✓';
+            }
+            updateManhwaSelectionCount();
+        });
+
+        container.appendChild(item);
+    });
+
+    updateManhwaSelectionCount();
+}
+
+function applyManhwaChapterRange() {
+    const fromVal = parseFloat(document.getElementById('manhwa-range-from').value);
+    const toVal = parseFloat(document.getElementById('manhwa-range-to').value);
+
+    if (isNaN(fromVal) || isNaN(toVal)) {
+        showToast('Please enter valid numbers for chapter range', 'warning');
+        return;
+    }
+
+    const minVal = Math.min(fromVal, toVal);
+    const maxVal = Math.max(fromVal, toVal);
+
+    selectedManhwaChapterIds.clear();
+    currentManhwaChapters.forEach(c => {
+        const num = parseChapterNum(c);
+        if (num >= minVal && num <= maxVal) {
+            selectedManhwaChapterIds.add(c.id);
+        }
+    });
+
+    renderManhwaChaptersGrid();
+    showToast(`Selected range ${minVal} - ${maxVal} (${selectedManhwaChapterIds.size} chapters)`, 'info');
+}
+
+function updateManhwaNamingPreview() {
+    if (!currentManhwa) return;
+    const customNameEl = document.getElementById('manhwa-opt-custom-name');
+    const includeRangeEl = document.getElementById('manhwa-opt-include-range');
+    const previewArchiveEl = document.getElementById('manhwa-naming-preview-archive');
+    const previewChapterEl = document.getElementById('manhwa-naming-preview-chapter');
+    if (!previewArchiveEl || !previewChapterEl) return;
+
+    const customName = customNameEl ? customNameEl.value.trim() : '';
+    const baseName = customName || currentManhwa.title || 'Manhwa';
+    const includeRange = includeRangeEl ? includeRangeEl.checked : true;
+
+    let first = '1', last = '1';
+    if (currentManhwaChapters && currentManhwaChapters.length > 0) {
+        const selected = currentManhwaChapters.filter(c => selectedManhwaChapterIds.has(c.id));
+        if (selected.length > 0) {
+            const nums = selected.map(parseChapterNum).filter(n => n !== 999999).sort((a, b) => a - b);
+            if (nums.length > 0) {
+                first = nums[0].toString();
+                last = nums[nums.length - 1].toString();
+            } else {
+                first = selected[0].chapter_num || '1';
+                last = selected[selected.length - 1].chapter_num || first;
+            }
+        }
+    }
+
+    const archiveName = includeRange ? `${baseName}_Chapter_${first}-${last}.cbz` : `${baseName}.cbz`;
+    const chapterName = `${baseName} - Chapter ${first}.pdf`;
+
+    previewArchiveEl.textContent = `📦 Archive: ${archiveName}`;
+    previewChapterEl.textContent = `📄 Chapter: ${chapterName}`;
+}
+
+function updateManhwaSelectionCount() {
+    const badge = document.getElementById('manhwa-selected-count-badge');
+    if (badge) {
+        badge.textContent = `${selectedManhwaChapterIds.size} of ${currentManhwaChapters.length} selected`;
+    }
+
+    const dlBtn = document.getElementById('btn-manhwa-start-download');
+    const dlCountSpan = document.getElementById('btn-manhwa-dl-count');
+    if (dlCountSpan) dlCountSpan.textContent = selectedManhwaChapterIds.size;
+    if (dlBtn) dlBtn.disabled = (selectedManhwaChapterIds.size === 0);
+    updateManhwaNamingPreview();
+}
+
+async function startManhwaDownloadJob() {
+    if (selectedManhwaChapterIds.size === 0 || !currentManhwa) return;
+
+    const customNameEl = document.getElementById('manhwa-opt-custom-name');
+    const includeRangeEl = document.getElementById('manhwa-opt-include-range');
+    const customTitle = customNameEl && customNameEl.value.trim() ? customNameEl.value.trim() : undefined;
+    const includeRange = includeRangeEl ? includeRangeEl.checked : true;
+
+    const payload = {
+        provider: currentManhwa.provider,
+        manga_id: currentManhwa.id,
+        manga_title: currentManhwa.title,
+        custom_title: customTitle,
+        include_range: includeRange,
+        manga_cover: currentManhwa.cover_url || '',
+        selected_chapter_ids: Array.from(selectedManhwaChapterIds),
+        chapters: currentManhwaChapters,
+        save_cbz: document.getElementById('manhwa-opt-cbz').checked,
+        save_pdf: document.getElementById('manhwa-opt-pdf').checked,
+        save_images: document.getElementById('manhwa-opt-images').checked,
+        combine_cbz: document.getElementById('manhwa-opt-combine').checked,
+        clean_temp: document.getElementById('manhwa-opt-clean-temp').checked,
+    };
+
+    try {
+        const resp = await fetch('/api/download/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+
+        if (!resp.ok) {
+            const err = await resp.json();
+            showToast(`Error: ${err.detail || 'Could not start download'}`, 'error');
+            return;
+        }
+
+        showToast(`Download started for ${selectedManhwaChapterIds.size} manhwa chapters!`, 'success');
+        switchTab('tab-downloads');
+    } catch (err) {
+        showToast(`Failed to start: ${err.message}`, 'error');
+    }
+}
+
+// ==========================================
 // 3. Dedicated H / Doujinshi Search
 // ==========================================
 function initHSearch() {
@@ -771,6 +1253,29 @@ async function startHDownload(saveCbz, savePdf) {
 // ==========================================
 // 4. Download Status, Incomplete Pages & Logs
 // ==========================================
+async function togglePauseDownloadJob() {
+    const btn = document.getElementById('btn-pause-download');
+    if (!btn) return;
+    const isPaused = (lastDownloadStatus === 'paused');
+    btn.disabled = true;
+    btn.innerHTML = isPaused ? '<span>⏳</span> Resuming...' : '<span>⏳</span> Pausing...';
+
+    try {
+        const endpoint = isPaused ? '/api/download/resume' : '/api/download/pause';
+        const resp = await fetch(endpoint, { method: 'POST' });
+        const data = await resp.json();
+        if (resp.ok) {
+            showToast(isPaused ? 'Download resumed' : 'Download paused', isPaused ? 'info' : 'warning');
+        } else {
+            showToast(data.detail || 'Could not toggle pause state', 'error');
+        }
+        pollDownloadStatus();
+    } catch (err) {
+        console.error('Pause/resume request failed:', err);
+        btn.disabled = false;
+    }
+}
+
 async function cancelDownloadJob() {
     const btn = document.getElementById('btn-cancel-download');
     btn.innerHTML = '<span>⏳</span> Cancelling...';
@@ -824,7 +1329,7 @@ async function pollDownloadStatus() {
                 activeStage.style.color = 'var(--success)';
             } else if (state.status === 'error') {
                 activeStage.style.color = 'var(--danger)';
-            } else if (state.status === 'cancelled') {
+            } else if (state.status === 'cancelled' || state.status === 'paused') {
                 activeStage.style.color = 'var(--warning)';
             } else {
                 activeStage.style.color = 'var(--accent-color)';
@@ -851,12 +1356,31 @@ async function pollDownloadStatus() {
         }
         document.getElementById('pages-progress-label').textContent = pgLabel;
 
-        // Cancel Button state
+        // Pause / Continue & Cancel Button states
+        const pauseBtn = document.getElementById('btn-pause-download');
         const cancelBtn = document.getElementById('btn-cancel-download');
         if (state.status === 'running') {
+            if (pauseBtn) {
+                pauseBtn.disabled = false;
+                pauseBtn.className = 'btn-amber';
+                pauseBtn.innerHTML = '⏸ Pause';
+            }
+            cancelBtn.disabled = false;
+            cancelBtn.innerHTML = '⏹ Cancel Task';
+        } else if (state.status === 'paused') {
+            if (pauseBtn) {
+                pauseBtn.disabled = false;
+                pauseBtn.className = 'btn-primary btn-green';
+                pauseBtn.innerHTML = '▶ Continue';
+            }
             cancelBtn.disabled = false;
             cancelBtn.innerHTML = '⏹ Cancel Task';
         } else {
+            if (pauseBtn) {
+                pauseBtn.disabled = true;
+                pauseBtn.className = 'btn-amber';
+                pauseBtn.innerHTML = '⏸ Pause';
+            }
             cancelBtn.disabled = true;
             cancelBtn.innerHTML = state.status === 'cancelled' ? 'Cancelled' : '⏹ Cancel Task';
         }
@@ -1178,173 +1702,448 @@ function renderLogs() {
 }
 
 // ==========================================
-// 7. CBZ ⇄ PDF Converter (with Progress & Cancel)
+// 7. CBZ ⇄ PDF Converter (with Bulk Support, Progress & Cancel)
 // ==========================================
+let converterQueue = [];
+let converterQueuePollTimer = null;
+
 function initConverter() {
     const dropZone = document.getElementById('drop-zone');
     const fileInput = document.getElementById('converter-file-input');
-    const cancelBtn = document.getElementById('btn-cancel-conversion');
+    const btnDownloadZip = document.getElementById('btn-download-all-zip');
+    const btnCancelAll = document.getElementById('btn-cancel-all-conv');
+    const btnClearCompleted = document.getElementById('btn-clear-completed');
 
-    if (!dropZone || !fileInput) return;
-
-    ['dragenter', 'dragover'].forEach(eventName => {
-        dropZone.addEventListener(eventName, (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            dropZone.style.borderColor = 'var(--accent-color)';
-            dropZone.style.background = 'rgba(99, 102, 241, 0.08)';
+    if (dropZone) {
+        ['dragenter', 'dragover'].forEach(eventName => {
+            dropZone.addEventListener(eventName, (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dropZone.classList.add('dragover');
+            });
         });
-    });
 
-    ['dragleave', 'drop'].forEach(eventName => {
-        dropZone.addEventListener(eventName, (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            dropZone.style.borderColor = 'var(--border-color)';
-            dropZone.style.background = 'var(--bg-card)';
+        ['dragleave', 'drop'].forEach(eventName => {
+            dropZone.addEventListener(eventName, (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dropZone.classList.remove('dragover');
+            });
         });
-    });
 
-    dropZone.addEventListener('drop', (e) => {
-        const files = e.dataTransfer.files;
-        if (files.length > 0) {
-            uploadAndConvertFile(files[0]);
-        }
-    });
-
-    fileInput.addEventListener('change', (e) => {
-        if (e.target.files.length > 0) {
-            uploadAndConvertFile(e.target.files[0]);
-        }
-    });
-
-    if (cancelBtn) {
-        cancelBtn.addEventListener('click', () => {
-            if (activeConversionJobId) {
-                cancelActiveConversion(activeConversionJobId);
+        dropZone.addEventListener('drop', (e) => {
+            const files = e.dataTransfer.files;
+            if (files && files.length > 0) {
+                handleBulkConverterFiles(files);
             }
         });
     }
+
+    if (fileInput) {
+        fileInput.addEventListener('change', (e) => {
+            if (e.target.files && e.target.files.length > 0) {
+                handleBulkConverterFiles(e.target.files);
+                e.target.value = ''; // Reset so the same file(s) can be selected again
+            }
+        });
+    }
+
+    if (btnDownloadZip) {
+        btnDownloadZip.addEventListener('click', handleDownloadAllConvertedZip);
+    }
+
+    if (btnCancelAll) {
+        btnCancelAll.addEventListener('click', handleCancelAllConversions);
+    }
+
+    if (btnClearCompleted) {
+        btnClearCompleted.addEventListener('click', handleClearFinishedConversions);
+    }
 }
 
-async function uploadAndConvertFile(file) {
-    const ext = file.name.split('.').pop().toLowerCase();
-    if (ext !== 'cbz' && ext !== 'pdf') {
-        showToast('Please select a .cbz or .pdf archive', 'warning');
+function handleBulkConverterFiles(fileList) {
+    const validFiles = [];
+    let invalidCount = 0;
+
+    for (let i = 0; i < fileList.length; i++) {
+        const file = fileList[i];
+        const ext = file.name.split('.').pop().toLowerCase();
+        if (ext === 'cbz' || ext === 'pdf') {
+            validFiles.push(file);
+        } else {
+            invalidCount++;
+        }
+    }
+
+    if (invalidCount > 0) {
+        showToast(`Skipped ${invalidCount} non-.cbz / non-.pdf file(s)`, 'warning');
+    }
+
+    if (validFiles.length === 0) return;
+
+    for (const file of validFiles) {
+        const ext = file.name.split('.').pop().toLowerCase();
+        const targetFormat = (ext === 'cbz') ? 'PDF' : 'CBZ';
+        const queueItem = {
+            id: 'conv-' + Date.now() + '-' + Math.random().toString(36).substring(2, 8),
+            filename: file.name,
+            file: file,
+            filepath: null,
+            ext: ext,
+            targetFormat: targetFormat,
+            jobId: null,
+            status: 'queued', // queued | uploading | converting | completed | cancelled | error
+            percent: 0,
+            stage: 'Queued for conversion...',
+            errorMessage: null,
+            outputFile: null
+        };
+        converterQueue.push(queueItem);
+    }
+
+    showToast(`Added ${validFiles.length} file(s) to conversion queue`, 'info');
+    renderConverterQueue();
+    processConverterQueue();
+    ensureConverterPolling();
+}
+
+function renderConverterQueue() {
+    const queueSection = document.getElementById('converter-queue-container');
+    const queueList = document.getElementById('converter-queue-list');
+    const badgeEl = document.getElementById('conv-queue-badge');
+    const btnDownloadZip = document.getElementById('btn-download-all-zip');
+    const btnCancelAll = document.getElementById('btn-cancel-all-conv');
+    const btnClearCompleted = document.getElementById('btn-clear-completed');
+
+    if (!queueSection || !queueList) return;
+
+    if (converterQueue.length === 0) {
+        queueSection.style.display = 'none';
         return;
     }
 
-    const container = document.getElementById('converter-progress-container');
-    const fileNameEl = document.getElementById('conv-file-name');
-    const badgeEl = document.getElementById('conv-target-badge');
-    const stageEl = document.getElementById('conv-stage-text');
-    const percentEl = document.getElementById('conv-percent-text');
-    const fillEl = document.getElementById('conv-progress-fill');
-    const downloadBtn = document.getElementById('btn-download-converted');
-    const cancelBtn = document.getElementById('btn-cancel-conversion');
+    queueSection.style.display = 'block';
 
-    container.style.display = 'block';
-    fileNameEl.textContent = file.name;
-    badgeEl.textContent = (ext === 'cbz') ? 'CONVERTING TO PDF' : 'CONVERTING TO CBZ';
-    stageEl.textContent = 'Uploading file to server...';
-    percentEl.textContent = '0%';
-    fillEl.style.width = '0%';
-    downloadBtn.style.display = 'none';
-    cancelBtn.disabled = false;
-    cancelBtn.style.display = 'inline-block';
+    const completedCount = converterQueue.filter(item => item.status === 'completed').length;
+    const runningCount = converterQueue.filter(item => item.status === 'uploading' || item.status === 'converting').length;
+    const hasFinished = converterQueue.some(item => ['completed', 'cancelled', 'error'].includes(item.status));
 
-    const formData = new FormData();
-    formData.append('file', file);
+    if (badgeEl) {
+        badgeEl.textContent = `${converterQueue.length} file${converterQueue.length > 1 ? 's' : ''} (${completedCount} completed)`;
+    }
+
+    if (btnDownloadZip) {
+        btnDownloadZip.style.display = (completedCount > 0) ? 'inline-flex' : 'none';
+        btnDownloadZip.textContent = completedCount > 1 ? `📦 Download All as ZIP (${completedCount})` : '📦 Download as ZIP';
+    }
+
+    if (btnCancelAll) {
+        btnCancelAll.style.display = (runningCount > 0) ? 'inline-flex' : 'none';
+    }
+
+    if (btnClearCompleted) {
+        btnClearCompleted.style.display = hasFinished ? 'inline-flex' : 'none';
+    }
+
+    // Render items efficiently
+    queueList.innerHTML = '';
+    converterQueue.forEach(item => {
+        const card = document.createElement('div');
+        card.className = `conv-queue-card ${item.status === 'completed' ? 'is-completed' : ''} ${item.status === 'error' ? 'is-error' : ''}`;
+        card.id = `card-${item.id}`;
+
+        const isCbzToPdf = item.ext === 'cbz';
+        const fileIcon = isCbzToPdf ? '📦' : '📄';
+        const targetBadgeClass = isCbzToPdf ? 'to-pdf' : 'to-cbz';
+
+        let actionHtml = '';
+        if (item.status === 'completed' && item.jobId) {
+            actionHtml = `
+                <a href="/api/convert/download/${item.jobId}" class="btn-primary" download>⬇ Download</a>
+                <button type="button" class="btn-ghost btn-remove-item" title="Remove from list">✕</button>
+            `;
+        } else if (item.status === 'uploading' || item.status === 'converting') {
+            actionHtml = `
+                <button type="button" class="btn-danger-ghost btn-cancel-item">⏹ Cancel</button>
+            `;
+        } else {
+            actionHtml = `
+                <button type="button" class="btn-ghost btn-remove-item" title="Remove from list">✕</button>
+            `;
+        }
+
+        card.innerHTML = `
+            <div class="conv-card-top">
+                <div class="conv-file-details">
+                    <span class="conv-type-icon">${fileIcon}</span>
+                    <div class="conv-name-wrap">
+                        <span class="conv-filename">${escapeHtml(item.filename)}</span>
+                        <div class="conv-badge-row">
+                            <span class="target-badge ${targetBadgeClass}">${item.ext.toUpperCase()} ➔ ${item.targetFormat}</span>
+                            <span class="tag" style="font-size:0.72rem;">${item.status.toUpperCase()}</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="conv-card-actions">
+                    ${actionHtml}
+                </div>
+            </div>
+            <div class="conv-card-progress">
+                <div class="conv-progress-labels">
+                    <span class="conv-stage-txt" id="stage-${item.id}">${escapeHtml(item.stage)}</span>
+                    <span class="conv-percent-txt" id="percent-${item.id}">${item.percent}%</span>
+                </div>
+                <div class="conv-track">
+                    <div class="conv-fill ${item.status === 'completed' ? 'is-completed' : ''} ${item.status === 'error' ? 'is-error' : ''}" id="fill-${item.id}" style="width: ${item.percent}%;"></div>
+                </div>
+                ${item.errorMessage ? `<div class="conv-error-msg">⚠️ ${escapeHtml(item.errorMessage)}</div>` : ''}
+            </div>
+        `;
+
+        const cancelBtn = card.querySelector('.btn-cancel-item');
+        if (cancelBtn) {
+            cancelBtn.addEventListener('click', () => cancelConversionItem(item.id));
+        }
+
+        const removeBtn = card.querySelector('.btn-remove-item');
+        if (removeBtn) {
+            removeBtn.addEventListener('click', () => removeConversionItem(item.id));
+        }
+
+        queueList.appendChild(card);
+    });
+}
+
+function updateQueueItemDom(item) {
+    const stageEl = document.getElementById(`stage-${item.id}`);
+    const percentEl = document.getElementById(`percent-${item.id}`);
+    const fillEl = document.getElementById(`fill-${item.id}`);
+
+    if (stageEl) stageEl.textContent = item.stage;
+    if (percentEl) percentEl.textContent = `${item.percent}%`;
+    if (fillEl) fillEl.style.width = `${item.percent}%`;
+}
+
+async function processConverterQueue() {
+    const MAX_CONCURRENT = 3;
+    const activeCount = converterQueue.filter(item => item.status === 'uploading' || item.status === 'converting').length;
+    const availableSlots = MAX_CONCURRENT - activeCount;
+
+    if (availableSlots <= 0) return;
+
+    const queuedItems = converterQueue.filter(item => item.status === 'queued').slice(0, availableSlots);
+
+    for (const item of queuedItems) {
+        startConversionItem(item);
+    }
+}
+
+async function startConversionItem(item) {
+    item.status = 'uploading';
+    item.stage = 'Uploading file to server...';
+    item.percent = 5;
+    renderConverterQueue();
 
     try {
-        const resp = await fetch('/api/convert/start-upload', {
+        let resp;
+        if (item.file) {
+            const formData = new FormData();
+            formData.append('file', item.file);
+            resp = await fetch('/api/convert/start-upload', {
+                method: 'POST',
+                body: formData,
+            });
+        } else if (item.filepath) {
+            resp = await fetch('/api/convert/start-library', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ filepath: item.filepath }),
+            });
+        } else {
+            throw new Error('No source file provided');
+        }
+
+        if (!resp.ok) {
+            const err = await resp.json();
+            throw new Error(err.detail || 'Failed to start conversion');
+        }
+
+        const data = await resp.json();
+        item.jobId = data.job_id;
+        item.status = 'converting';
+        item.stage = 'Extracting archive pages...';
+        item.percent = 10;
+        renderConverterQueue();
+        ensureConverterPolling();
+
+    } catch (err) {
+        item.status = 'error';
+        item.errorMessage = err.message;
+        item.stage = 'Failed to start';
+        renderConverterQueue();
+        showToast(`Error on ${item.filename}: ${err.message}`, 'error');
+        processConverterQueue();
+    }
+}
+
+function ensureConverterPolling() {
+    if (converterQueuePollTimer) return;
+
+    converterQueuePollTimer = setInterval(async () => {
+        const activeItems = converterQueue.filter(item => item.status === 'converting' && item.jobId);
+
+        if (activeItems.length === 0 && !converterQueue.some(item => item.status === 'queued' || item.status === 'uploading')) {
+            clearInterval(converterQueuePollTimer);
+            converterQueuePollTimer = null;
+            return;
+        }
+
+        let stateChanged = false;
+
+        for (const item of activeItems) {
+            try {
+                const resp = await fetch(`/api/convert/status/${item.jobId}`);
+                if (!resp.ok) continue;
+
+                const job = await resp.json();
+                item.stage = job.stage || item.stage;
+                item.percent = typeof job.percent === 'number' ? job.percent : item.percent;
+
+                if (job.status === 'completed') {
+                    item.status = 'completed';
+                    item.percent = 100;
+                    item.stage = 'Conversion completed!';
+                    item.outputFile = job.output_file;
+                    stateChanged = true;
+                    showToast(`✅ Converted '${item.filename}' to ${item.targetFormat}!`, 'success');
+                } else if (job.status === 'cancelled') {
+                    item.status = 'cancelled';
+                    item.stage = 'Conversion cancelled.';
+                    stateChanged = true;
+                } else if (job.status === 'error') {
+                    item.status = 'error';
+                    item.errorMessage = job.error_message || 'Conversion error';
+                    item.stage = 'Failed';
+                    stateChanged = true;
+                    showToast(`❌ Conversion failed: ${item.filename}`, 'error');
+                } else {
+                    updateQueueItemDom(item);
+                }
+            } catch (e) {
+                console.error(`Error polling conversion ${item.jobId}:`, e);
+            }
+        }
+
+        if (stateChanged) {
+            renderConverterQueue();
+            processConverterQueue();
+        }
+    }, 700);
+}
+
+async function cancelConversionItem(itemId) {
+    const item = converterQueue.find(x => x.id === itemId);
+    if (!item) return;
+
+    if (item.status === 'queued') {
+        item.status = 'cancelled';
+        item.stage = 'Cancelled before start';
+        renderConverterQueue();
+        processConverterQueue();
+        return;
+    }
+
+    if (item.jobId && (item.status === 'uploading' || item.status === 'converting')) {
+        item.stage = 'Cancelling...';
+        updateQueueItemDom(item);
+        try {
+            await fetch(`/api/convert/cancel/${item.jobId}`, { method: 'POST' });
+            item.status = 'cancelled';
+            item.stage = 'Cancelled.';
+            showToast(`Cancelled conversion for ${item.filename}`, 'warning');
+        } catch (e) {
+            console.error('Cancel request failed:', e);
+        }
+        renderConverterQueue();
+        processConverterQueue();
+    }
+}
+
+function removeConversionItem(itemId) {
+    const index = converterQueue.findIndex(x => x.id === itemId);
+    if (index === -1) return;
+
+    const item = converterQueue[index];
+    if (item.jobId && (item.status === 'uploading' || item.status === 'converting')) {
+        fetch(`/api/convert/cancel/${item.jobId}`, { method: 'POST' }).catch(() => {});
+    }
+
+    converterQueue.splice(index, 1);
+    renderConverterQueue();
+    processConverterQueue();
+}
+
+async function handleCancelAllConversions() {
+    const runningItems = converterQueue.filter(item => item.status === 'uploading' || item.status === 'converting');
+    if (runningItems.length === 0) return;
+
+    for (const item of runningItems) {
+        cancelConversionItem(item.id);
+    }
+}
+
+function handleClearFinishedConversions() {
+    converterQueue = converterQueue.filter(item => item.status === 'uploading' || item.status === 'converting' || item.status === 'queued');
+    renderConverterQueue();
+}
+
+async function handleDownloadAllConvertedZip() {
+    const completedItems = converterQueue.filter(item => item.status === 'completed' && item.jobId);
+    if (completedItems.length === 0) {
+        showToast('No completed conversions available for ZIP download.', 'warning');
+        return;
+    }
+
+    const btn = document.getElementById('btn-download-all-zip');
+    const origText = btn ? btn.innerHTML : '📦 Download All as ZIP';
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '⏳ Archiving ZIP...';
+    }
+
+    try {
+        const jobIds = completedItems.map(item => item.jobId);
+        const resp = await fetch('/api/convert/download-zip', {
             method: 'POST',
-            body: formData,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ job_ids: jobIds }),
         });
 
         if (!resp.ok) {
             const err = await resp.json();
-            throw new Error(err.detail || 'Upload failed');
+            throw new Error(err.detail || 'Failed to generate ZIP archive');
         }
 
-        const data = await resp.json();
-        activeConversionJobId = data.job_id;
-        startConversionPolling(data.job_id);
+        const blob = await resp.blob();
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.style.display = 'none';
+        a.href = url;
+        a.download = `manga_converted_batch_${Date.now()}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.URL.revokeObjectURL(url);
+
+        showToast(`Downloaded batch archive with ${completedItems.length} file(s)!`, 'success');
 
     } catch (err) {
-        stageEl.textContent = 'Error: ' + err.message;
-        cancelBtn.style.display = 'none';
-        showToast(`Conversion failed: ${err.message}`, 'error');
-    }
-}
-
-function startConversionPolling(jobId) {
-    if (conversionPollInterval) clearInterval(conversionPollInterval);
-
-    conversionPollInterval = setInterval(async () => {
-        try {
-            const resp = await fetch(`/api/convert/status/${jobId}`);
-            if (!resp.ok) return;
-
-            const job = await resp.json();
-            const stageEl = document.getElementById('conv-stage-text');
-            const percentEl = document.getElementById('conv-percent-text');
-            const fillEl = document.getElementById('conv-progress-fill');
-            const downloadBtn = document.getElementById('btn-download-converted');
-            const cancelBtn = document.getElementById('btn-cancel-conversion');
-
-            stageEl.textContent = job.stage;
-            percentEl.textContent = `${job.percent}%`;
-            fillEl.style.width = `${job.percent}%`;
-
-            if (job.status === 'completed') {
-                clearInterval(conversionPollInterval);
-                activeConversionJobId = null;
-                cancelBtn.style.display = 'none';
-
-                const dlUrl = `/api/convert/download/${jobId}`;
-                downloadBtn.href = dlUrl;
-                downloadBtn.style.display = 'inline-block';
-
-                showToast('Conversion completed! Starting download...', 'success');
-
-                const a = document.createElement('a');
-                a.style.display = 'none';
-                a.href = dlUrl;
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-            }
-            else if (job.status === 'cancelled') {
-                clearInterval(conversionPollInterval);
-                activeConversionJobId = null;
-                cancelBtn.style.display = 'none';
-                stageEl.textContent = 'Conversion was cancelled.';
-            }
-            else if (job.status === 'error') {
-                clearInterval(conversionPollInterval);
-                activeConversionJobId = null;
-                cancelBtn.style.display = 'none';
-                stageEl.textContent = 'Conversion failed: ' + (job.error_message || 'Unknown error');
-                showToast('Conversion failed', 'error');
-            }
-
-        } catch (err) {
-            console.error('Error polling conversion:', err);
+        showToast(`Batch download failed: ${err.message}`, 'error');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = origText;
         }
-    }, 600);
-}
-
-async function cancelActiveConversion(jobId) {
-    const cancelBtn = document.getElementById('btn-cancel-conversion');
-    cancelBtn.textContent = 'Cancelling...';
-    cancelBtn.disabled = true;
-
-    try {
-        await fetch(`/api/convert/cancel/${jobId}`, { method: 'POST' });
-        showToast('Conversion cancelled', 'warning');
-    } catch (err) {
-        console.error('Cancel failed:', err);
     }
 }
 
@@ -1355,32 +2154,27 @@ async function convertLibraryFile(filepath) {
 
     if (!confirm(`Convert '${filename}' into a .${targetFormat.toLowerCase()} archive?`)) return;
 
-    try {
-        const resp = await fetch('/api/convert/start-library', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ filepath: filepath })
-        });
+    const queueItem = {
+        id: 'conv-' + Date.now() + '-' + Math.random().toString(36).substring(2, 8),
+        filename: filename,
+        file: null,
+        filepath: filepath,
+        ext: ext,
+        targetFormat: targetFormat,
+        jobId: null,
+        status: 'queued',
+        percent: 0,
+        stage: 'Queued for conversion...',
+        errorMessage: null,
+        outputFile: null
+    };
 
-        if (!resp.ok) {
-            const err = await resp.json();
-            throw new Error(err.detail || 'Could not start conversion');
-        }
-
-        const data = await resp.json();
-        switchTab('tab-converter');
-
-        const container = document.getElementById('converter-progress-container');
-        document.getElementById('conv-file-name').textContent = filename;
-        document.getElementById('conv-target-badge').textContent = `TO ${targetFormat}`;
-        container.style.display = 'block';
-
-        activeConversionJobId = data.job_id;
-        startConversionPolling(data.job_id);
-
-    } catch (err) {
-        showToast(`Failed: ${err.message}`, 'error');
-    }
+    converterQueue.push(queueItem);
+    switchTab('tab-converter');
+    renderConverterQueue();
+    processConverterQueue();
+    ensureConverterPolling();
+    showToast(`Added '${filename}' to conversion queue`, 'info');
 }
 
 // ==========================================

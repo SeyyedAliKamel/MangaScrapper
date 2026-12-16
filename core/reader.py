@@ -90,7 +90,11 @@ def get_book_info(path: str) -> Dict[str, Any]:
                 last_folder = folder
         return {"format": "cbz", "pages": len(entries), "chapters": chapters if len(chapters) > 1 else []}
 
-    import pypdfium2 as pdfium
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        raise RuntimeError("In-browser PDF reading requires 'pypdfium2'. Please install it using: pip install pypdfium2")
+
     with _pdf_lock:
         pdf = pdfium.PdfDocument(path)
         try:
@@ -112,7 +116,11 @@ def get_page_image(path: str, index: int) -> Tuple[bytes, str]:
         mime = MIME_TYPES.get(os.path.splitext(name)[1].lower(), "application/octet-stream")
         return data, mime
 
-    import pypdfium2 as pdfium
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        raise RuntimeError("In-browser PDF reading requires 'pypdfium2'. Please install it using: pip install pypdfium2")
+
     with _pdf_lock:
         pdf = pdfium.PdfDocument(path)
         try:
